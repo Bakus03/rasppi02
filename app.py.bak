@@ -1,0 +1,275 @@
+"""
+app.py — Fusionné : MQTT (old) + SocketIO + WorkerManager (new)
+Port : 5001  |  Raspberry Pi 5 — 192.168.254.178
+"""
+
+import os
+import glob
+import argparse
+import logging
+from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+from flask import Flask, jsonify, request
+from flask_cors import CORS
+from flask_socketio import SocketIO
+
+logging.basicConfig(level=logging.INFO,
+                    format='%(asctime)s %(levelname)s %(name)s : %(message)s')
+logger = logging.getLogger(__name__)
+
+# ── Application Flask ────────────────────────────────────────────────────────
+app = Flask(__name__)
+CORS(app)
+
+socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading",
+                    logger=False, engineio_logger=False)
+
+# ── Dictionnaire des connexions partagé avec les routes ─────────────────────
+connections: dict = {}   # meter_id → {port, connected, connected_at}
+
+# ── MQTT (modules Raspberry) — chargé EN PREMIER pour éviter import circulaire
+try:
+    from mqtt_client import MQTTClient
+    from compteur_mqtt import CompteurMQTT
+    from dispatch_manager import DispatchManager
+    mqtt = MQTTClient()
+    mqtt.connect()
+    compteur_mqtt = CompteurMQTT(mqtt)
+    compteur_mqtt.ecouter_commandes()
+    dispatch = DispatchManager(compteur_mqtt)
+    _mqtt_available = True
+    logger.info("MQTT connecté")
+except Exception as e:
+    mqtt = None
+    compteur_mqtt = None
+    dispatch = None
+    _mqtt_available = False
+    logger.warning("MQTT indisponible : %s", e)
+
+# ── Import DLMS service — après MQTT pour éviter l'import circulaire ─────────
+try:
+    from dlms_service import DLMSServiceManager, COMMAND_MAP, set_socketio
+    set_socketio(socketio)
+    _dlms_available = True
+except Exception as e:
+    logger.warning("dlms_service indisponible : %s — mode mock activé", e)
+    _dlms_available = False
+    DLMSServiceManager = None
+    COMMAND_MAP = {}
+
+# ── DLMS Manager ─────────────────────────────────────────────────────────────
+if _dlms_available:
+    dlms_manager = DLMSServiceManager(dispatch_manager=dispatch)
+else:
+    dlms_manager = None
+
+# ── WorkerManager : surveille uniquement /dev/optique_* ─────────────────────
+class WorkerManager:
+    """Surveille les ports optiques et met à jour le dict connections."""
+
+    def __init__(self, interval: int = 5):
+        self.interval = interval
+        self._running = False
+        self._thread = None
+
+    def _ports(self):
+        return sorted(glob.glob('/dev/optique_*'))
+
+    def start(self):
+        import threading
+        self._running = True
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        logger.info("WorkerManager démarré")
+
+    def stop(self):
+        self._running = False
+
+    def _run(self):
+        import time
+        while self._running:
+            try:
+                ports = self._ports()
+                socketio.emit('available_ports', {'ports': ports})
+            except Exception as e:
+                logger.warning("WorkerManager : %s", e)
+            import time as t
+            t.sleep(self.interval)
+
+    def get_ports(self):
+        return self._ports()
+
+
+worker_manager = WorkerManager()
+
+# ── Routes MQTT héritées (ancienne API) ──────────────────────────────────────
+
+@app.route('/api/mqtt/test', methods=['GET'])
+def mqtt_test():
+    if not _mqtt_available:
+        return jsonify({'error': 'MQTT non disponible'}), 503
+    return jsonify({'status': 'ok', 'connected': mqtt.is_connected()
+                    if hasattr(mqtt, 'is_connected') else True})
+
+
+@app.route('/api/compteur/<port>/lire', methods=['GET'])
+def lire_compteur(port):
+    if not dlms_manager:
+        return jsonify({'error': 'Service DLMS indisponible'}), 503
+    commands = request.args.getlist('cmd', type=int) or list(COMMAND_MAP.keys())
+    result = dlms_manager.read_single(port, commands)
+    return jsonify(result)
+
+
+@app.route('/api/compteur/<port>/simuler', methods=['POST'])
+def simuler_compteur(port):
+    data = request.get_json(force=True) or {}
+    if compteur_mqtt:
+        try:
+            compteur_mqtt.simuler(port, data)
+            return jsonify({'success': True})
+        except Exception as e:
+            return jsonify({'error': str(e)}), 500
+    return jsonify({'error': 'MQTT non disponible'}), 503
+
+
+@app.route('/api/hub/<port>/lire', methods=['GET'])
+def lire_hub(port):
+    """Lecture de tous les compteurs d'un hub (ex : /dev/optique_GS2E2_CPT1 → CPT4)."""
+    if not dlms_manager:
+        return jsonify({'error': 'Service DLMS indisponible'}), 503
+    base = port.rstrip('0123456789')
+    hub_ports = sorted(glob.glob(f'/dev/optique_*'))
+    hub_ports = [p for p in hub_ports if p.startswith(base)]
+    commands = request.args.getlist('cmd', type=int) or list(COMMAND_MAP.keys())
+    results = {}
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        futures = {ex.submit(dlms_manager.read_single, p, commands): p
+                   for p in hub_ports}
+        for fut in as_completed(futures):
+            p = futures[fut]
+            try:
+                results[p] = fut.result()
+            except Exception as e:
+                results[p] = {'error': str(e)}
+    return jsonify({'success': True, 'results': results})
+
+
+@app.route('/api/read', methods=['POST'])
+def read_single_legacy():
+    """Lecture simple (ancienne API)."""
+    if not dlms_manager:
+        return jsonify({'error': 'Service DLMS indisponible'}), 503
+    data = request.get_json(force=True) or {}
+    meter_id = data.get('meter_id')
+    obis = data.get('obis')
+    if not meter_id or not obis:
+        return jsonify({'error': 'meter_id et obis requis'}), 400
+    conn = dlms_manager.get_connection(meter_id)
+    if not conn:
+        return jsonify({'error': f"Compteur {meter_id} inconnu"}), 404
+    result = conn.read_single(obis)
+    return jsonify(result)
+
+
+@app.route('/api/read/all', methods=['POST'])
+def read_all():
+    """Lecture de tous les compteurs connectés (ancienne API)."""
+    if not dlms_manager:
+        return jsonify({'error': 'Service DLMS indisponible'}), 503
+    data = request.get_json(force=True) or {}
+    bulk_mode = data.get('bulk_mode', False)
+    obis_list = data.get('obis_list')
+    result = dlms_manager.read_all_meters(obis_list=obis_list, bulk_mode=bulk_mode)
+    return jsonify(result)
+
+
+@app.route('/api/read/multiple', methods=['POST'])
+def read_multiple():
+    """Lecture de plusieurs compteurs en parallèle (ancienne API)."""
+    if not dlms_manager:
+        return jsonify({'error': 'Service DLMS indisponible'}), 503
+    data = request.get_json(force=True) or {}
+    meter_ids = data.get('meter_ids', [])
+    obis_list = data.get('obis_list')
+    bulk_mode = data.get('bulk_mode', False)
+    if not meter_ids:
+        return jsonify({'error': 'meter_ids requis'}), 400
+    results = {}
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        futures = {
+            ex.submit(dlms_manager.read_meter, mid, obis_list, bulk_mode): mid
+            for mid in meter_ids
+        }
+        for fut in as_completed(futures):
+            mid = futures[fut]
+            try:
+                results[mid] = fut.result()
+            except Exception as e:
+                results[mid] = {'error': str(e)}
+    return jsonify({'success': True, 'results': results})
+
+
+# ── Routes DLMS principales (déléguées à dlms_routes) ───────────────────────
+from routes.dlms_routes import register_routes
+register_routes(app, socketio, connections, worker_manager)
+
+
+# ── SocketIO events de base ──────────────────────────────────────────────────
+@socketio.on('connect')
+def on_connect():
+    logger.info("Client SocketIO connecté")
+    ports = sorted(glob.glob('/dev/optique_*'))
+    socketio.emit('available_ports', {'ports': ports})
+
+
+@socketio.on('disconnect')
+def on_disconnect():
+    logger.info("Client SocketIO déconnecté")
+
+
+# ── Arrêt propre ─────────────────────────────────────────────────────────────
+import atexit
+
+@atexit.register
+def shutdown():
+    worker_manager.stop()
+    if dlms_manager:
+        dlms_manager.shutdown()
+    if mqtt and _mqtt_available:
+        try:
+            mqtt.disconnect()
+        except Exception:
+            pass
+
+
+# ── Point d'entrée ───────────────────────────────────────────────────────────
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='Serveur AMI/DLMS Flask')
+    parser.add_argument('--host', default='0.0.0.0')
+    parser.add_argument('--port', type=int, default=5001)
+    parser.add_argument('--debug', action='store_true')
+    parser.add_argument('--no-workers', action='store_true',
+                        help='Désactiver le WorkerManager')
+    args = parser.parse_args()
+
+    if not args.no_workers:
+        worker_manager.start()
+
+    # ── Rapport des ports optiques au démarrage ──────────────────────────
+    ports_detectes = sorted(glob.glob('/dev/optique_*'))
+    if ports_detectes:
+        logger.info("Ports optiques détectés : %s", ', '.join(ports_detectes))
+    else:
+        logger.warning("Aucun port /dev/optique_* détecté au démarrage")
+        # Afficher les ports série bruts pour aider au diagnostic
+        import glob as _g
+        bruts = _g.glob('/dev/ttyUSB*') + _g.glob('/dev/ttyACM*')
+        if bruts:
+            logger.warning("Ports série bruts présents (udev non appliqué ?) : %s",
+                           ', '.join(sorted(bruts)))
+
+    logger.info("Démarrage sur %s:%d (debug=%s)", args.host, args.port, args.debug)
+    socketio.run(app, host=args.host, port=args.port, debug=args.debug,
+                 use_reloader=False, allow_unsafe_werkzeug=True)
